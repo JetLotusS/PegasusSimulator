@@ -10,7 +10,11 @@ from pegasus.simulator.logic.state import State
 from pegasus.simulator.logic.graphical_sensors import GraphicalSensor
 from pegasus.simulator.logic.interface.pegasus_interface import PegasusInterface
 
-from isaacsim.sensors.camera.camera import Camera
+# Isaac Sim 6.0: the isaacsim.sensors.camera.Camera class was removed. Cameras are now
+# created as standard USD Camera prims and the image stream is obtained through a
+# replicator render product attached to that prim.
+import omni.replicator.core as rep
+from pxr import UsdGeom, Gf
 from omni.usd import get_stage_next_free_path
 
 # Auxiliary scipy and numpy modules
@@ -56,7 +60,7 @@ class MonocularCamera(GraphicalSensor):
         # Configurations of the camera
         self._depth = config.get("depth", True)
         self._position = config.get("position", np.array([0.30, 0.0, 0.0]))
-        self._orientation = config.get("orientation", np.array([0.0, 0.0, 180.0]))
+        self._orientation = config.get("orientation", np.array([-90.0, 0.0, 90.0]))
         self._resolution = config.get("resolution", (1920, 1200))
         self._clipping_range = config.get("clipping_range", (0.05, 100.0))
         self._frequency = config.get("frequency", 30)
@@ -83,11 +87,16 @@ class MonocularCamera(GraphicalSensor):
         self._state = {}
         self._camera_full_set = False
 
+        # USD camera prim and the replicator render product attached to it (Isaac Sim 6.0)
+        self._camera_prim = None
+        self._render_product = None
+        self._render_product_path = None
+
         self.counter = 0
 
 
     def initialize(self, vehicle):
-        
+
         # Initialize the Super class "object" attributes
         super().initialize(vehicle)
 
@@ -97,36 +106,50 @@ class MonocularCamera(GraphicalSensor):
         # Get the camera name that was actually created (and update the camera name)
         self._camera_name = self._stage_prim_path.rpartition("/")[-1]
 
-        # Create the camera object attached to the rigid body vehicle
-        self._camera = Camera(
-            prim_path=self._stage_prim_path,
-            frequency=self._frequency,
-            resolution=self._resolution)
-        
-        # Set the camera position locally with respect to the drone
-        self._camera.set_local_pose(np.array(self._position), Rotation.from_euler("ZYX", self._orientation, degrees=True).as_quat())
-        
+        # Create a standard USD Camera prim attached to the rigid body vehicle
+        stage = PegasusInterface().world.stage
+        self._camera_prim = stage.DefinePrim(self._stage_prim_path, "Camera")
+
+        # Set the camera position/orientation locally with respect to the drone using USD xform ops
+        xformable = UsdGeom.Xformable(self._camera_prim)
+        xformable.ClearXformOpOrder()
+        xformable.AddTranslateOp().Set(Gf.Vec3d(float(self._position[0]), float(self._position[1]), float(self._position[2])))
+        orient_quat = Rotation.from_euler("ZYX", self._orientation, degrees=True).as_quat()  # [x, y, z, w]
+        xformable.AddOrientOp().Set(Gf.Quatf(float(orient_quat[3]), float(orient_quat[0]), float(orient_quat[1]), float(orient_quat[2])))
+
+        # Encode the requested intrinsics (fx, fy, cx, cy) into the USD camera attributes, so that
+        # the rendered image is consistent with the camera_info that gets published.
+        cam = UsdGeom.Camera(self._camera_prim)
+        h_aperture = float(self._resolution[0])
+        v_aperture = self.fx * float(self._resolution[1]) / self.fy
+        cam.GetFocalLengthAttr().Set(float(self.fx))
+        cam.GetHorizontalApertureAttr().Set(h_aperture)
+        cam.GetVerticalApertureAttr().Set(float(v_aperture))
+        cam.GetHorizontalApertureOffsetAttr().Set(float(self.cx - 0.5 * self._resolution[0]))
+        cam.GetVerticalApertureOffsetAttr().Set(float(self.cy - 0.5 * self._resolution[1]))
+        cam.GetClippingRangeAttr().Set(Gf.Vec2f(float(self._clipping_range[0]), float(self._clipping_range[1])))
+
     def start(self):
 
-        # Start the camera
-        self._camera.initialize()
-
-        # Set the correct properties of the camera (this must be done after the camera object is initialized)
-        self._camera.set_lens_distortion_model("OmniLensDistortionOpenCvPinholeAPI")
-        self._camera.set_resolution(self._resolution, maintain_square_pixels=True)
-        self._camera.set_clipping_range(*self._clipping_range)
-        self._camera.set_opencv_pinhole_properties(cx=self.cx, cy=self.cy, fx=self.fx, fy=self.fy)
-        self._camera.set_frequency(self._frequency)
-
-        # Check if depth is enabled, if so, set the depth properties
-        if self._depth:
-            self._camera.add_distance_to_image_plane_to_frame()
+        # Create the replicator render product for the camera. This is what produces the image
+        # stream that the ROS2 (or other) backends publish.
+        self._render_product = rep.create.render_product(self._stage_prim_path, self._resolution)
+        self._render_product_path = self._render_product.path
 
         # Signal that the camera is fully set
         self._camera_full_set = True
 
     def stop(self):
         self._camera_full_set = False
+
+        # Destroy the render product so it can be recreated cleanly on the next play
+        if self._render_product is not None:
+            try:
+                self._render_product.destroy()
+            except Exception:
+                pass
+        self._render_product = None
+        self._render_product_path = None
 
     @property
     def state(self):
@@ -161,18 +184,18 @@ class MonocularCamera(GraphicalSensor):
             self._state = {}
             self._state["camera_name"] = self._camera_name
             self._state["stage_prim_path"] = self._stage_prim_path
+            self._state["render_product_path"] = self._render_product_path
             self._state["height"] = self._resolution[1]
             self._state["width"] = self._resolution[0]
             self._state["frequency"] = self._frequency
-            self._state["camera"] = self._camera
             self._state["intrinsics"] = self._intrinsics
 
             if self._depth:
                 self._state["depth"] = True
 
-            # To actually get the image data from the camera, you can use:
-            #self._state["camera"].get_rgb_image()  # For RGB image
-            
+            # The image data is streamed through the replicator render product
+            # (self._render_product_path) and consumed by the backends (e.g. ROS2).
+
         # If something goes wrong during the data acquisition, just return None
         except:
             self._state = None

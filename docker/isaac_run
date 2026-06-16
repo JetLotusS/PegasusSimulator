@@ -1,0 +1,64 @@
+#!/bin/bash
+# isaac_run - launch Isaac Sim, or run a Python script with Isaac Sim's bundled Python, with the
+# bundled ROS 2 bridge environment configured. Mirrors the Pegasus docs' `isaac_run` helper,
+# adapted for the Isaac Sim container (Isaac at /isaac-sim).
+#
+#   isaac_run script.py [args...]   # run a standalone script with Isaac Sim's python
+#   isaac_run --<flags>             # pass flags to the Isaac Sim launcher
+#   isaac_run                       # launch the headless WebRTC streaming app
+set -e
+
+ISAACSIM_PATH="${ISAACSIM_PATH:-/isaac-sim}"
+ISAACSIM_PYTHON="${ISAACSIM_PYTHON:-${ISAACSIM_PATH}/python.sh}"
+ISAACSIM_LAUNCHER="${ISAACSIM_PATH}/isaac-sim.sh"
+ISAACSIM_HEADLESS="${ISAACSIM_PATH}/runheadless.sh"
+
+if [ ! -x "$ISAACSIM_PYTHON" ]; then
+    echo "❌ Isaac Sim python.sh not found at: $ISAACSIM_PYTHON"
+    exit 1
+fi
+
+# --- Clean ROS overlay env that would conflict with Isaac's bundled Python/ROS ---
+unset ROS_VERSION ROS_PYTHON_VERSION AMENT_PREFIX_PATH COLCON_PREFIX_PATH PYTHONPATH CMAKE_PREFIX_PATH
+for ros_path in /opt/ros/humble /opt/ros/jazzy /opt/ros/iron; do
+    export LD_LIBRARY_PATH=$(echo "$LD_LIBRARY_PATH" | tr ':' '\n' | grep -v "^${ros_path}" | paste -sd':' -)
+done
+
+# --- Select the bundled ROS 2 distro based on the Ubuntu version (24.04 -> jazzy, else humble) ---
+UBUNTU_VERSION=""
+[ -f /etc/os-release ] && UBUNTU_VERSION=$(grep "^VERSION_ID=" /etc/os-release | cut -d'"' -f2)
+if [ "$UBUNTU_VERSION" = "24.04" ]; then
+    export ROS_DISTRO=jazzy
+else
+    export ROS_DISTRO=humble
+fi
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:${ISAACSIM_PATH}/exts/isaacsim.ros2.bridge/${ROS_DISTRO}/lib:${ISAACSIM_PATH}/exts/isaacsim.ros2.core/${ROS_DISTRO}/lib"
+
+if [ $# -eq 0 ]; then
+    # No args -> launch the headless WebRTC streaming app (no GUI in a headless container)
+    if [ -x "$ISAACSIM_HEADLESS" ]; then
+        echo "🧠 Launching Isaac Sim (headless WebRTC streaming)..."
+        exec "$ISAACSIM_HEADLESS" --allow-root
+    fi
+    exec "$ISAACSIM_LAUNCHER" --allow-root
+elif [[ "$1" == --* ]]; then
+    # Flags -> pass to the Isaac Sim launcher
+    if [ -x "$ISAACSIM_LAUNCHER" ]; then
+        exec "$ISAACSIM_LAUNCHER" "$@"
+    fi
+    exec "$ISAACSIM_HEADLESS" "$@"
+elif [ -f "$1" ]; then
+    # A Python script -> run with Isaac Sim's bundled Python
+    SCRIPT_PATH="$1"
+    shift
+    echo "🚀 Running with Isaac Sim Python: $SCRIPT_PATH"
+    exec "$ISAACSIM_PYTHON" "$SCRIPT_PATH" "$@"
+else
+    echo "❌ Unknown argument or file not found: '$1'"
+    echo "Usage:"
+    echo "  isaac_run                 → launch headless WebRTC streaming app"
+    echo "  isaac_run my_script.py    → run script with Isaac Sim Python"
+    echo "  isaac_run --headless ...  → launch Isaac Sim with CLI flags"
+    exit 1
+fi

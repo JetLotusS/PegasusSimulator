@@ -33,7 +33,7 @@ from pegasus.simulator.logic.backends.backend import Backend
 import omni
 import omni.graph.core as og
 import omni.replicator.core as rep
-from isaacsim.ros2.bridge import read_camera_info
+import numpy as np
 
 
 class ROS2Backend(Backend):
@@ -395,7 +395,9 @@ class ROS2Backend(Backend):
     def add_monocular_camera_writter(self, data):
 
         # List all the available writers: print(rep.writers.WriterRegistry._writers)
-        render_prod_path = data["camera"]._render_product_path
+        # Isaac Sim 6.0: the camera no longer exposes a Camera object; the render product
+        # path is provided directly by the MonocularCamera sensor in its state dictionary.
+        render_prod_path = data["render_product_path"]
 
         # Create the writer for the rgb camera
         writer = rep.writers.get("LdrColorSDROS2PublishImage")
@@ -418,20 +420,51 @@ class ROS2Backend(Backend):
 
         # Create a writer for publishing the camera info
         writer_info = rep.writers.get("ROS2PublishCameraInfo")
-        camera_info, _ = read_camera_info(render_product_path=render_prod_path)
+
+        # Default camera_info values derived from the intrinsics computed by the MonocularCamera
+        # sensor. These are used as a fallback if isaacsim.ros2.bridge.read_camera_info is not
+        # available (the API changed across Isaac Sim versions).
+        width = data.get("width", 0)
+        height = data.get("height", 0)
+        intrinsics = data.get("intrinsics", None)
+        k = np.eye(3) if intrinsics is None else np.array(intrinsics)
+        r = np.eye(3)
+        p = np.array([
+            [k[0, 0], 0.0, k[0, 2], 0.0],
+            [0.0, k[1, 1], k[1, 2], 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ])
+        projection_type = "pinhole"
+        distortion_model = ""
+        distortion_coefficients = np.array([])
+
+        try:
+            from isaacsim.ros2.bridge import read_camera_info
+            camera_info, _ = read_camera_info(render_product_path=render_prod_path)
+            width = camera_info.width
+            height = camera_info.height
+            k = camera_info.k
+            r = camera_info.r
+            p = camera_info.p
+            projection_type = camera_info.distortion_model
+            distortion_model = camera_info.distortion_model
+            distortion_coefficients = camera_info.d
+        except Exception:
+            carb.log_warn("isaacsim.ros2.bridge.read_camera_info unavailable - publishing camera_info from computed intrinsics")
+
         writer_info.initialize(
-            nodeNamespace=self._namespace + str(self._id), 
-            topicName=data["camera_name"] + "/color/camera_info", 
-            frameId=data["camera_name"], 
+            nodeNamespace=self._namespace + str(self._id),
+            topicName=data["camera_name"] + "/color/camera_info",
+            frameId=data["camera_name"],
             queueSize=1,
-            width=camera_info.width,
-            height=camera_info.height,
-            projectionType=camera_info.distortion_model,
-            k=camera_info.k.reshape([1, 9]),
-            r=camera_info.r.reshape([1, 9]),
-            p=camera_info.p.reshape([1, 12]),
-            physicalDistortionModel=camera_info.distortion_model,
-            physicalDistortionCoefficients=camera_info.d,
+            width=width,
+            height=height,
+            projectionType=projection_type,
+            k=np.array(k).reshape([1, 9]),
+            r=np.array(r).reshape([1, 9]),
+            p=np.array(p).reshape([1, 12]),
+            physicalDistortionModel=distortion_model,
+            physicalDistortionCoefficients=distortion_coefficients,
         )
 
         writer_info.attach([render_prod_path])
@@ -439,10 +472,17 @@ class ROS2Backend(Backend):
         # Add the writer to the dictionary
         self.graphical_sensors_writers[data["camera_name"]].append(writer_info)
 
-        gate_path = omni.syntheticdata.SyntheticData._get_node_path("PostProcessDispatch" + "IsaacSimulationGate", render_prod_path)
-
-        # Set step input of the Isaac Simulation Gate nodes upstream of ROS publishers to control their execution rate
-        og.Controller.attribute(gate_path + ".inputs:step").set(int(60/data["frequency"]))
+        # Set step input of the Isaac Simulation Gate nodes upstream of ROS publishers to control
+        # their execution rate. The synthetic data helper moved to isaacsim.core.synthetic_data
+        # in Isaac Sim 6.0.
+        try:
+            import isaacsim.core.synthetic_data as synthetic_data
+            gate_path = synthetic_data.SyntheticData._get_node_path(
+                "PostProcessDispatch" + "IsaacSimulationGate", render_prod_path
+            )
+            og.Controller.attribute(gate_path + ".inputs:step").set(int(60 / data["frequency"]))
+        except Exception:
+            carb.log_warn("Could not set simulation gate step rate for camera - continuing without rate control")
 
     def update_lidar_data(self, data):
 

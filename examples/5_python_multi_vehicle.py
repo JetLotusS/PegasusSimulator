@@ -20,7 +20,7 @@ simulation_app = SimulationApp({"headless": False})
 # The actual script should start here
 # -----------------------------------
 import omni.timeline
-from omni.isaac.core.world import World
+from isaacsim.core.api.world import World
 
 # Used for adding extra lights to the environment
 import isaacsim.core.utils.prims as prim_utils
@@ -43,7 +43,6 @@ from scipy.spatial.transform import Rotation
 from pathlib import Path
 
 import random
-from isaacsim.util.debug_draw import _debug_draw
 
 
 class PegasusApp:
@@ -132,12 +131,16 @@ class PegasusApp:
         num_samples2,_ = trajectory2.shape
 
         # Draw the lines of the desired trajectory in Isaac Sim with the same color as the output plots for the paper
-        draw = _debug_draw.acquire_debug_draw_interface()
+        # Isaac Sim 6.0: the debug draw interface moved to omni.debugdraw
         point_list_1 = [(trajectory1[i,1], trajectory1[i,2], trajectory1[i,3]) for i in range(num_samples1)]
-        draw.draw_lines_spline(point_list_1, (31/255, 119/255, 180/255, 1), 5, False)
-
         point_list_2 = [(trajectory2[i,1], trajectory2[i,2], trajectory2[i,3]) for i in range(num_samples2)]
-        draw.draw_lines_spline(point_list_2, (255/255, 0, 0, 1), 5, False)
+        try:
+            import omni.debugdraw
+            draw = omni.debugdraw.get_debug_draw_interface()
+            draw.draw_lines_spline(point_list_1, (31/255, 119/255, 180/255, 1), 5, False)
+            draw.draw_lines_spline(point_list_2, (255/255, 0, 0, 1), 5, False)
+        except Exception:
+            carb.log_warn("Debug draw not available - trajectory visualization skipped")
 
         self.world.reset()
 

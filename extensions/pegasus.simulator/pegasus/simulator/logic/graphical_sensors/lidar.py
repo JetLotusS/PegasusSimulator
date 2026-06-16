@@ -10,9 +10,7 @@ from pegasus.simulator.logic.state import State
 from pegasus.simulator.logic.graphical_sensors import GraphicalSensor
 from pegasus.simulator.logic.interface.pegasus_interface import PegasusInterface
 
-# Imports the python bindings to interact with lidar sensor
-import omni.kit.commands
-from pxr import Gf, UsdGeom  
+from isaacsim.sensors.experimental.rtx import Lidar as RtxLidar
 from omni.usd import get_stage_next_free_path
 
 # Auxiliary scipy and numpy modules
@@ -28,7 +26,7 @@ class Lidar(GraphicalSensor):
         """
         Initialize the Lidar class
 
-        The available configurations for the lidar are available in the folder exts/omni.isaac.sensor/data/lidar_configs
+        The available configurations for the lidar are available in the folder exts/isaacsim.sensors.rtx/data/lidar_configs
         Check also the official documentation:
         https://docs.omniverse.nvidia.com/isaacsim/latest/features/sensors_simulation/isaac_sim_sensors_rtx_based_lidar.html
         """
@@ -59,16 +57,21 @@ class Lidar(GraphicalSensor):
 
         # Get the camera name that was actually created (and update the camera name)
         self._lidar_name = self._stage_prim_path.rpartition("/")[-1]
-        
-        _, self._sensor = omni.kit.commands.execute(
-            "IsaacSensorCreateRtxLidar",
+
+        # Create the RTX lidar prim. orientation is expected as [w, x, y, z]
+        # (self._orientation is a scipy quaternion expressed as [x, y, z, w]).
+        self._sensor = RtxLidar.create(
             path=self._lidar_name,
             parent=self._vehicle.prim_path + "/body",
-            config= self._sensor_configuration["sensor_configuration"],
-            translation=(self._position[0], self._position[1], self._position[2]),
-            orientation=Gf.Quatd(self._orientation[3], self._orientation[0], self._orientation[1], self._orientation[2])
+            config=self._sensor_configuration,
+            translations=np.array([[self._position[0], self._position[1], self._position[2]]]),
+            orientations=np.array([[self._orientation[3], self._orientation[0], self._orientation[1], self._orientation[2]]]),
         )
-    
+
+        # Update the stage prim path to the actual prim that was created under the vehicle body
+        self._stage_prim_path = self._vehicle.prim_path + "/body/" + self._lidar_name
+
+
     def start(self):
 
         # If show_render is True, then create a render product for the lidar in the Isaac Sim environment

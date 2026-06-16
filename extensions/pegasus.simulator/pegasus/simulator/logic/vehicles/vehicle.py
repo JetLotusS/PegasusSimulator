@@ -18,7 +18,7 @@ import omni.usd
 from isaacsim.core.utils.prims import define_prim, get_prim_at_path
 from omni.usd import get_stage_next_free_path
 from isaacsim.core.api.robots.robot import Robot
-from omni.isaac.dynamic_control import _dynamic_control
+from isaacsim.core.experimental.prims import RigidPrim
 
 # Extension APIs
 from pegasus.simulator.logic.state import State
@@ -94,8 +94,6 @@ class Vehicle(Robot):
             articulation_controller=None,
         )
 
-        self._vehicle_dc_interface = None
-
         # Add this object for the world to track, so that if we clear the world, this object is deleted from memory and
         # as a consequence, from the VehicleManager as well
         self._world.scene.add(self)
@@ -117,12 +115,18 @@ class Vehicle(Robot):
         # Set the flag that signals if the simulation is running or not
         self._sim_running = False
 
-        # Add a callback to start/stop of the simulation once the play/stop button is hit
-        self._world.add_timeline_callback(self._stage_prefix + "/start_stop_sim", self.sim_start_stop)
+        # Cache of RigidPrim instances, keyed by body part
+        self._rigid_body_prims = {}
+        self._physics_sim_view = None
 
-        # --------------------------------------------------------------------
-        # -------------------- Add sensors to the vehicle --------------------
-        # --------------------------------------------------------------------
+        # Flags tracking the articulation initialization/binding state (see initialize())
+        self._articulation_initialized = False
+        self._articulation_bound = False
+        self._articulation_bind_attempts = 0
+
+        # Flag set by the UI delegate to suppress backend start during the spawn-time reset cycle
+        self._initializing = False
+
         self._sensors = sensors
         
         for sensor in self._sensors:
@@ -200,6 +204,65 @@ class Vehicle(Robot):
     Operations
     """
 
+    def _readd_callback(self, kind: str, name: str, callback):
+        """
+        Method that idempotently registers a physics, render or timeline callback. It only
+        removes a callback that already exists, to avoid the noisy "callback doesn't exist" error
+        that the SimulationContext logs otherwise (Isaac Sim 6.0 may clear callbacks on reset/stop).
+
+        Args:
+            kind (str): The callback type, one of "physics", "render" or "timeline".
+            name (str): The unique name of the callback.
+            callback: The function to register for the callback.
+        """
+        exists_fn = getattr(self._world, f"{kind}_callback_exists", None)
+        remove_fn = getattr(self._world, f"remove_{kind}_callback", None)
+        add_fn = getattr(self._world, f"add_{kind}_callback", None)
+
+        try:
+            if remove_fn is not None and (exists_fn is None or exists_fn(name)):
+                remove_fn(name)
+        except Exception:
+            pass
+
+        add_fn(name, callback)
+
+    def _readd_all_callbacks(self, include_timeline: bool):
+        """
+        Method that re-registers all the vehicle physics and render callbacks, and optionally the
+        timeline callback. Used to keep the callbacks alive across the resets/stops that Isaac Sim
+        6.0 performs.
+
+        Args:
+            include_timeline (bool): Whether to also re-register the start/stop timeline callback.
+        """
+        for name, callback in [
+            (self._stage_prefix + "/state", self.update_state),
+            (self._stage_prefix + "/update", self.update),
+            (self._stage_prefix + "/Sensors", self.update_sensors),
+            (self._stage_prefix + "/mav_state", self.update_sim_state),
+        ]:
+            self._readd_callback("physics", name, callback)
+
+        self._readd_callback("render", self._stage_prefix + "/GraphicalSensors", self.update_graphical_sensors)
+
+        if include_timeline:
+            self._readd_callback("timeline", self._stage_prefix + "/start_stop_sim", self.sim_start_stop)
+
+    def initialize(self, physics_sim_view=None):
+        """
+        Method that initializes the underlying Robot (and its articulation) with the physics
+        simulation view. 
+
+        Args:
+            physics_sim_view: The physics simulation view provided by world.reset(). Defaults to None.
+        """
+        super().initialize(physics_sim_view=physics_sim_view)
+        self._articulation_initialized = True
+
+        # Re-register all callbacks (cleared by world.reset() right before this method is called)
+        self._readd_all_callbacks(include_timeline=True)
+
     def sim_start_stop(self, event):
         """
         Callback that is called every time there is a timeline event such as starting/stoping the simulation.
@@ -208,8 +271,14 @@ class Vehicle(Robot):
             event: A timeline event generated from Isaac Sim, such as starting or stoping the simulation.
         """
 
-        # If the start/stop button was pressed, then call the start and stop methods accordingly
-        if self._world.is_playing() and self._sim_running == False:
+        # If the start/stop button was pressed, then call the start and stop methods accordingly.
+        # The _initializing guard ignores the brief 'playing' event fired by world.reset_async()
+        # right after a vehicle spawn (UI flow), so the backends (e.g. PX4) are not started early.
+        if self._world.is_playing() and self._sim_running == False and not self._initializing:
+
+            # Re-register the physics/render callbacks 
+            self._readd_all_callbacks(include_timeline=False)
+
             self._sim_running = True
 
             # Initialize the sensors
@@ -230,9 +299,6 @@ class Vehicle(Robot):
         if self._world.is_stopped() and self._sim_running == True:
             self._sim_running = False
 
-            # Reset the DC interface
-            self._vehicle_dc_interface = None
-
             # Stop the sensors
             for sensor in self._sensors:
                 sensor.stop()
@@ -245,7 +311,64 @@ class Vehicle(Robot):
             for backend in self._backends:
                 backend.stop()
 
+            # Reset the cached physics handles, since they become invalid once the simulation stops
+            self._rigid_body_prims = {}
+            self._articulation_initialized = False
+            self._articulation_bind_attempts = 0
+            self._articulation_bound = False
+
             self.stop()
+
+    def _get_rigid_body_prim(self, body_part: str):
+        """
+        Method that returns a cached RigidPrim for the given body part. It uses
+        isaacsim.core.experimental.prims.RigidPrim, which handles physics initialization internally.
+
+        Args:
+            body_part (str): The body part path relative to the vehicle (e.g. "/body", "/rotor0").
+
+        Returns:
+            RigidPrim: The (cached) RigidPrim for the requested body part.
+        """
+        if body_part not in self._rigid_body_prims:
+            self._rigid_body_prims[body_part] = RigidPrim(self._stage_prefix + body_part)
+        return self._rigid_body_prims[body_part]
+
+    def ensure_articulation_handles(self):
+        """
+        Method that makes sure the articulation's physics handles are bound, so that joint control
+        (such as the propeller spin) works. 
+
+        Returns:
+            bool: True if the articulation handles are (now) initialized.
+        """
+        # Already confirmed bound earlier
+        if getattr(self, "_articulation_bound", False):
+            return True
+
+        # Common case: the normal world.reset() flow already initialized the articulation handles
+        if getattr(self, "handles_initialized", False):
+            self._articulation_bound = True
+            return True
+
+        # Only attempt a (re)bind once the physics simulation is actually running
+        if not self._get_rigid_body_prim("/body").is_physics_tensor_entity_valid():
+            return False
+
+        # Cap the number of attempts so we do not call initialize() on every physics step if
+        # binding never succeeds (the counter is reset when the simulation stops)
+        if getattr(self, "_articulation_bind_attempts", 0) >= 10:
+            return False
+        self._articulation_bind_attempts = getattr(self, "_articulation_bind_attempts", 0) + 1
+
+        # Bind the articulation against the current physics simulation view
+        try:
+            Robot.initialize(self)
+        except Exception:
+            pass
+
+        self._articulation_bound = bool(getattr(self, "handles_initialized", False))
+        return self._articulation_bound
 
     def apply_force(self, force, pos=[0.0, 0.0, 0.0], body_part="/body"):
         """
@@ -258,11 +381,14 @@ class Vehicle(Robot):
             body_part (str): . Defaults to "/body".
         """
 
-        # Get the handle of the rigidbody that we will apply the force to
-        rb = self.get_dc_interface().get_rigid_body(self._stage_prefix + body_part)
-
-        # Apply the force to the rigidbody. The force should be expressed in the rigidbody frame
-        self.get_dc_interface().apply_body_force(rb, carb._carb.Float3(force), carb._carb.Float3(pos), False)
+        rb = self._get_rigid_body_prim(body_part)
+        if not rb.is_physics_tensor_entity_valid():
+            return
+        rb.apply_forces_and_torques_at_pos(
+            forces=np.array([force]),
+            positions=np.array([pos]),
+            local_frame=True
+        )
 
     def apply_torque(self, torque, body_part="/body"):
         """
@@ -273,11 +399,13 @@ class Vehicle(Robot):
             body_part (str): . Defaults to "/body".
         """
 
-        # Get the handle of the rigidbody that we will apply a torque to
-        rb = self.get_dc_interface().get_rigid_body(self._stage_prefix + body_part)
-
-        # Apply the torque to the rigidbody. The torque should be expressed in the rigidbody frame
-        self.get_dc_interface().apply_body_torque(rb, carb._carb.Float3(torque), False)
+        rb = self._get_rigid_body_prim(body_part)
+        if not rb.is_physics_tensor_entity_valid():
+            return
+        rb.apply_forces_and_torques_at_pos(
+            torques=np.array([torque]),
+            local_frame=True
+        )
 
     def update_state(self, dt: float):
         """
@@ -288,30 +416,43 @@ class Vehicle(Robot):
             dt (float): The time elapsed between the previous and current function calls (s).
         """
 
-        # Get the body frame interface of the vehicle (this will be the frame used to get the position, orientation, etc.)
-        body = self.get_dc_interface().get_rigid_body(self._stage_prefix + "/body")
+        # In Isaac Sim 6.0, the ArticulationController is initialized by world.reset()
+        # via scene._finalize(), which calls Vehicle.initialize() with a valid physics_sim_view.
+        # If world.reset() has not been called yet, skip state updates until it is.
+        if not self._articulation_initialized:
+            return
 
-        # Get the current position and orientation in the inertial frame
-        pose = self.get_dc_interface().get_rigid_body_pose(body)
+        rb = self._get_rigid_body_prim("/body")
 
-        # Get the attitude according to the convention [w, x, y, z]
+        # Always get attitude via USD world transform (available immediately)
         prim = self._world.stage.GetPrimAtPath(self._stage_prefix + "/body")
         rotation_quat = get_world_transform_xform(prim).GetQuaternion()
         rotation_quat_real = rotation_quat.GetReal()
         rotation_quat_img = rotation_quat.GetImaginary()
 
-        # Get the angular velocity of the vehicle expressed in the body frame of reference
-        ang_vel = self.get_dc_interface().get_rigid_body_angular_velocity(body)
-
-        # The linear velocity [x_dot, y_dot, z_dot] of the vehicle's body frame expressed in the inertial frame of reference
-        linear_vel = self.get_dc_interface().get_rigid_body_linear_velocity(body)
+        if rb.is_physics_tensor_entity_valid():
+            # Get position and velocities from the physics tensor API. Cast to float64: the tensor
+            # API returns float32, but downstream consumers (e.g. the ROS 2 backend's geometry_msgs
+            # serializers) require Python floats / float64, otherwise rclpy aborts with a
+            # PyFloat_Check assertion / segfault.
+            positions, _ = rb.get_world_poses()
+            position = np.array(positions[0], dtype=np.float64)
+            linear_vels, angular_vels = rb.get_velocities()
+            linear_vel = np.array(linear_vels[0], dtype=np.float64)
+            ang_vel = np.array(angular_vels[0], dtype=np.float64)
+        else:
+            # Physics tensor not ready yet — fall back to USD world transform for position, zero velocities
+            world_transform: Gf.Matrix4d = omni.usd.get_world_transform_matrix(prim)
+            position = np.array(world_transform.ExtractTranslation(), dtype=np.float64)
+            linear_vel = np.zeros(3)
+            ang_vel = np.zeros(3)
 
         # Get the linear acceleration of the body relative to the inertial frame, expressed in the inertial frame
         # Note: we must do this approximation, since the Isaac sim does not output the acceleration of the rigid body directly
         linear_acceleration = (np.array(linear_vel) - self._state.linear_velocity) / dt
 
         # Update the state variable X = [x,y,z]
-        self._state.position = np.array(pose.p)
+        self._state.position = np.array(position)
 
         # Get the quaternion according in the [qx,qy,qz,qw] standard
         self._state.attitude = np.array(
@@ -404,10 +545,3 @@ class Vehicle(Robot):
         """
         for backend in self._backends:
             backend.update_state(self._state)
-
-    def get_dc_interface(self):
-
-        if self._vehicle_dc_interface is None:
-            self._vehicle_dc_interface = _dynamic_control.acquire_dynamic_control_interface()
-
-        return self._vehicle_dc_interface

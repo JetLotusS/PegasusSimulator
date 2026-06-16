@@ -10,11 +10,11 @@ from isaacsim.core.utils import stage
 import omni.graph.core as og
 from isaacsim.core.utils.prims import is_prim_path_valid
 from isaacsim.core.utils.prims import set_targets
-from omni.isaac.sensor import Camera
+# Isaac Sim 6.0: the camera sensor class was removed; cameras are plain USD Camera prims.
+from pxr import Gf, UsdGeom
 
 from pegasus.simulator.logic.graphs import Graph
 from pegasus.simulator.logic.vehicles import Vehicle
-from scipy.spatial.transform import Rotation
 import numpy as np
 
 class ROS2CameraGraph(Graph):
@@ -78,19 +78,16 @@ class ROS2CameraGraph(Graph):
         if self._camera_prim_path[0] != '/':
             self._camera_prim_path = f"{vehicle.prim_path}/{self._camera_prim_path}"
 
-        # Create the camera object attached to the vehicle
-        self.camera = Camera(
-            prim_path=self._camera_prim_path,
-            position=np.array([0.30, 0.0, 0.0]),
-            frequency=30.0,
-            resolution=self._resolution,
-            orientation=Rotation.from_euler("ZYX", [0.0, 0.0, 0.0], degrees=True).as_quat()
-        )
+        # Create the camera prim attached to the vehicle as a standard USD Camera (Isaac Sim 6.0).
+        current_stage = stage.get_current_stage()
+        if not is_prim_path_valid(self._camera_prim_path):
+            camera_prim = current_stage.DefinePrim(self._camera_prim_path, "Camera")
+            xformable = UsdGeom.Xformable(camera_prim)
+            xformable.ClearXformOpOrder()
+            xformable.AddTranslateOp().Set(Gf.Vec3d(0.30, 0.0, 0.0))
+            xformable.AddOrientOp().Set(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
 
-        # Initialize the camera sensor
-        self.camera.initialize()
-
-        # Create camera prism
+        # Make sure the camera prim was created successfully
         if not is_prim_path_valid(self._camera_prim_path):
             carb.log_error(f"Cannot create ROS2 Camera graph, the camera prim path \"{self._camera_prim_path}\" is not valid")
             return

@@ -1,0 +1,74 @@
+# docker compose setup for testing the Pegasus Simulator on Isaac Sim 6.0.0.
+#
+#   Build the image (bakes in PX4 SITL; ~10-20 min the first time):
+#       docker compose build
+#
+#   Open an interactive shell (the only service); the entrypoint installs the Pegasus extension
+#   and sets the ROS 2 env, then drops you at a bash prompt:
+#       docker compose run --rm pegasus-shell
+#
+#   From that shell you can launch things manually, e.g.:
+#       isaac_run examples/1_px4_single_vehicle.py        # PX4 + QGroundControl
+#       isaac_run examples/12_px4_ros2_streaming.py       # headless WebRTC stream (PX4 + ROS 2)
+#       /isaac-sim/runheadless.sh --allow-root ...         # Isaac Sim's own streaming app
+#
+# Requirements on the host: NVIDIA driver + nvidia-container-toolkit, and the image
+# nvcr.io/nvidia/isaac-sim:6.0.0 available (docker pull / nvcr login).
+
+x-isaac-common: &isaac-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: pegasus-isaacsim:6.0.0
+  # Run on the host network so PX4/MAVLink and ROS 2 traffic works without extra plumbing.
+  network_mode: host
+  environment:
+    - ACCEPT_EULA=Y
+    - PRIVACY_CONSENT=Y
+    - OMNI_KIT_ACCEPT_EULA=YES
+    - ISAACSIM_PATH=/isaac-sim
+    - ISAACSIM_PYTHON=/isaac-sim/python.sh
+    - PEGASUS_PATH=/root/PegasusSimulator
+  volumes:
+    # The Pegasus repository (the parent of this docker/ folder) is mounted live so edits to
+    # the migration are picked up without rebuilding the image.
+    - ../:/root/PegasusSimulator:rw
+    # NOTE: PX4-Autopilot is baked into the image at /root/PX4-Autopilot (see Dockerfile).
+    # Do NOT mount a volume there or it would shadow the pre-built PX4.
+    # Isaac Sim caches - persisting these dramatically speeds up subsequent launches.
+    - isaac-kit-cache:/isaac-sim/kit/cache:rw
+    - isaac-ov-cache:/root/.cache/ov:rw
+    - isaac-pip-cache:/root/.cache/pip:rw
+    - isaac-gl-cache:/root/.cache/nvidia/GLCache:rw
+    - isaac-compute-cache:/root/.nv/ComputeCache:rw
+    - isaac-logs:/root/.nvidia-omniverse/logs:rw
+    - isaac-data:/root/.local/share/ov/data:rw
+    - isaac-docs:/root/Documents:rw
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+
+services:
+  # Interactive shell - starts the container WITHOUT auto-running any python script. The
+  # entrypoint still installs the Pegasus extension and sets the ROS 2 env, then drops you to a
+  # bash prompt so you can launch things manually
+  pegasus-shell:
+    <<: *isaac-common
+    container_name: pegasus-shell
+    stdin_open: true
+    tty: true
+    command: ["bash"]
+
+volumes:
+  isaac-kit-cache:
+  isaac-ov-cache:
+  isaac-pip-cache:
+  isaac-gl-cache:
+  isaac-compute-cache:
+  isaac-logs:
+  isaac-data:
+  isaac-docs:

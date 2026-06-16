@@ -27,9 +27,14 @@ _build/
 **/*.dmp
 **/.thumbs
 
+# NVIDIA streaming SDK (NvStreamer) trace logs generated during WebRTC livestreaming
+**/*.etli
+**/NvStreamer-*.etli
+
 # IDE
 **/.idea/
 **/.vscode/.**
+.vscode
 
 # Isaac-Sim packman
 _isaac_sim
