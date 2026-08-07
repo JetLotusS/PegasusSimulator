@@ -13,9 +13,21 @@ enable_extension("isaacsim.ros2.bridge")
 # ROS2 imports
 import rclpy
 from std_msgs.msg import Float64
+from builtin_interfaces.msg import Time
 from geometry_msgs.msg import TransformStamped
 from sensor_msgs.msg import Imu, MagneticField, NavSatFix, NavSatStatus
 from geometry_msgs.msg import PoseStamped, TwistStamped, AccelStamped
+
+# Clock imports - used to publish the simulated time on the /clock topic
+try:
+    from rosgraph_msgs.msg import Clock
+    rosgraph_msgs_loaded = True
+except ImportError:
+    carb.log_warn("rosgraph_msgs not installed. Will not be able to publish the /clock topic with the ROS2 backend")
+    rosgraph_msgs_loaded = False
+
+# Used to query the simulated time that has elapsed since the simulation was played
+from isaacsim.core.api import SimulationContext
 
 # TF imports
 # Check if these libraries exist in the system
@@ -37,6 +49,10 @@ import numpy as np
 
 
 class ROS2Backend(Backend):
+
+    # Class level guard so that the /clock topic is only published by a single backend instance, even when
+    # multiple vehicles (and therefore multiple ROS2Backend objects) are spawned in the same simulation
+    _clock_owner = None
 
     def __init__(self, vehicle_id: int, num_rotors=4, config: dict = {}):
         """Initialize the ROS2 Camera class
@@ -70,6 +86,8 @@ class ROS2Backend(Backend):
             >>>  "pub_state": True,                             # Publish the state of the vehicle
             >>>  "pub_tf": False,                               # Publish the TF of the vehicle
             >>>  "sub_control": True,                           # Subscribe to the control topics
+            >>>  "use_sim_time": True,                          # Stamp the messages with the simulated time instead of the system (wall) clock
+            >>>  "pub_clock": False,                            # Publish the simulated time on the /clock topic
         """
 
         # Save the configurations for this backend
@@ -85,6 +103,11 @@ class ROS2Backend(Backend):
 
         # Check if the tf2_ros library is loaded and if the flag is set to True
         self._pub_tf = config.get("pub_tf", False) and tf2_ros_loaded
+
+        # Whether to stamp the messages with the simulated time (time elapsed since the simulation was played) instead
+        # of the system (wall) clock. This is the default, as it makes the state/sensor topics consistent with the
+        # camera/lidar topics, which are stamped with the simulated time by the Isaac Sim ROS 2 writers
+        self._use_sim_time = config.get("use_sim_time", True)
 
         # Start the actual ROS2 setup here
         try:
@@ -155,7 +178,16 @@ class ROS2Backend(Backend):
             
             if config.get("pub_gps_vel", True):
                 self.gps_vel_pub = self.node.create_publisher(TwistStamped, self._namespace + str(self._id) + "/" + config.get("gps_vel_topic", "sensors/gps_twist"), rclpy.qos.qos_profile_sensor_data)
-        
+
+        # -----------------------------------------------------
+        # Create the publisher for the simulated clock. This is what allows other ROS 2 nodes launched with
+        # 'use_sim_time:=true' to run on the simulated time instead of the system clock
+        # -----------------------------------------------------
+        self.clock_pub = None
+        if config.get("pub_clock", False) and rosgraph_msgs_loaded and ROS2Backend._clock_owner is None:
+            ROS2Backend._clock_owner = self
+            self.clock_pub = self.node.create_publisher(Clock, "/clock", rclpy.qos.QoSProfile(depth=10))
+
 
     def initialize_subscribers(self):
 
@@ -168,11 +200,61 @@ class ROS2Backend(Backend):
                 self.rotor_subs.append(self.node.create_subscription(Float64, self._namespace + str(self._id) + "/control/rotor" + str(i) + "/ref", lambda x: self.rotor_callback(x, i),10))
 
 
+    def get_time_stamp(self):
+        """Returns the timestamp to put in the header of every message published by this backend.
+
+        When 'use_sim_time' is enabled (the default), this is the simulated time that has elapsed since the simulation
+        was played, i.e. the exact same time source that the Isaac Sim ROS 2 writers use to stamp the camera and lidar
+        messages ('IsaacReadSimulationTime'). Otherwise, the system (wall) clock of the ROS 2 node is used.
+
+        Returns:
+            builtin_interfaces.msg.Time: The timestamp to use in the header of the messages
+        """
+
+        if not self._use_sim_time:
+            return self.node.get_clock().now().to_msg()
+
+        return self.get_sim_time_stamp()
+
+    def get_sim_time_stamp(self):
+        """Returns the simulated time that has elapsed since the simulation was played, as a ROS 2 timestamp.
+
+        Returns:
+            builtin_interfaces.msg.Time: The simulated time that has elapsed since the simulation was played
+        """
+
+        # Note that the simulation context does not exist yet while the vehicle is being created, in which case
+        # we fallback to 0.0
+        simulation_context = SimulationContext.instance()
+        elapsed_time = 0.0 if simulation_context is None else simulation_context.current_time
+
+        # Split the time in seconds and nanoseconds, guarding against the rounding of the nanoseconds overflowing
+        seconds = int(elapsed_time)
+        nanoseconds = int(round((elapsed_time - seconds) * 1e9))
+        if nanoseconds >= 1000000000:
+            seconds += 1
+            nanoseconds -= 1000000000
+
+        return Time(sec=seconds, nanosec=nanoseconds)
+
+    def publish_clock(self):
+        """Publishes the current simulated time on the /clock topic, so that other ROS 2 nodes launched with
+        'use_sim_time:=true' can run on the simulated time. Only the backend instance that owns the clock publisher
+        actually publishes anything.
+        """
+
+        if self.clock_pub is None:
+            return
+
+        msg = Clock()
+        msg.clock = self.get_sim_time_stamp()
+        self.clock_pub.publish(msg)
+
     def send_static_transforms(self):
 
         # Create the transformation from base_link FLU (ROS standard) to base_link FRD (standard in airborn and marine vehicles)
         t = TransformStamped()
-        t.header.stamp = self.node.get_clock().now().to_msg()
+        t.header.stamp = self.get_time_stamp()
         t.header.frame_id = self._namespace + '_' + 'base_link'
         t.child_frame_id = self._namespace + '_' + 'base_link_frd'
 
@@ -189,7 +271,7 @@ class ROS2Backend(Backend):
 
         # Create the transform from map, i.e inertial frame (ROS standard) to map_ned (standard in airborn or marine vehicles)
         t = TransformStamped()
-        t.header.stamp = self.node.get_clock().now().to_msg()
+        t.header.stamp = self.get_time_stamp()
         t.header.frame_id = "map"
         t.child_frame_id = "map_ned"
         
@@ -219,7 +301,7 @@ class ROS2Backend(Backend):
         accel = AccelStamped()
 
         # Update the header
-        pose.header.stamp = self.node.get_clock().now().to_msg()
+        pose.header.stamp = self.get_time_stamp()
         twist.header.stamp = pose.header.stamp
         twist_inertial.header.stamp = pose.header.stamp
         accel.header.stamp = pose.header.stamp
@@ -323,7 +405,7 @@ class ROS2Backend(Backend):
         msg = Imu()
 
         # Update the header
-        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.header.stamp = self.get_time_stamp()
         msg.header.frame_id = self._namespace + '_' + "base_link_frd"
         
         # Update the angular velocity (NED + FRD)
@@ -345,7 +427,7 @@ class ROS2Backend(Backend):
         msg_vel = TwistStamped()
 
         # Update the headers
-        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.header.stamp = self.get_time_stamp()
         msg.header.frame_id = "map_ned"
         msg_vel.header.stamp = msg.header.stamp
         msg_vel.header.frame_id = msg.header.frame_id
@@ -375,7 +457,7 @@ class ROS2Backend(Backend):
         msg = MagneticField()
 
         # Update the headers
-        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.header.stamp = self.get_time_stamp()
         msg.header.frame_id = "base_link_frd"
 
         msg.magnetic_field.x = data["magnetic_field"][0]
@@ -524,7 +606,10 @@ class ROS2Backend(Backend):
         from the communication interface. This method will be called by the simulation on every physics step
         """
 
-        # In this case, do nothing as we are sending messages as soon as new data arrives from the sensors and state
+        # Publish the simulated time on the /clock topic (only done by the backend that owns the clock publisher)
+        self.publish_clock()
+
+        # Other than that, do nothing as we are sending messages as soon as new data arrives from the sensors and state
         # and updating the reference for the thrusters as soon as receiving from ROS2 topics
         # Just poll for new ROS 2 messages in a non-blocking way
         rclpy.spin_once(self.node, timeout_sec=0)

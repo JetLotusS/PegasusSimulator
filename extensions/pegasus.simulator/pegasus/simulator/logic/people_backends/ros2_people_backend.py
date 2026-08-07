@@ -15,19 +15,26 @@ enable_extension("isaacsim.ros2.bridge")
 
 # ROS2 imports
 import rclpy
+from builtin_interfaces.msg import Time
 from geometry_msgs.msg import PoseStamped
+
+# Used to query the simulated time that has elapsed since the simulation was played
+from isaacsim.core.api import SimulationContext
 
 class ROS2PeopleBackend(PeopleBackend):
 
-    def __init__(self, person_id: int, namespace="people", topic="person"):
+    def __init__(self, person_id: int, namespace="people", topic="person", use_sim_time=True):
         """
-        Initialize the ROS2 People Backend                
+        Initialize the ROS2 People Backend
         """
 
         # Save the configurations for this backend
         self._id = person_id
         self._namespace = namespace
         self._topic = topic
+
+        # Whether to stamp the messages with the simulated time instead of the system (wall) clock
+        self._use_sim_time = use_sim_time
 
         # Start the actual ROS2 setup here
         try:
@@ -48,7 +55,35 @@ class ROS2PeopleBackend(PeopleBackend):
         # Create publishers for the state of the person in ENU
         # -----------------------------------------------------
         self.pose_pub = self.node.create_publisher(PoseStamped, self._namespace + "/" + self._topic + str(self._id), rclpy.qos.qos_profile_sensor_data)
-    
+
+
+    def get_time_stamp(self):
+        """Returns the timestamp to put in the header of every message published by this backend.
+
+        When 'use_sim_time' is enabled (the default), this is the simulated time that has elapsed since the simulation
+        was played. Otherwise, the system (wall) clock of the ROS 2 node is used.
+
+        Returns:
+            builtin_interfaces.msg.Time: The timestamp to use in the header of the messages
+        """
+
+        if not self._use_sim_time:
+            return self.node.get_clock().now().to_msg()
+
+        # Note that the simulation context does not exist yet while the person is being created, in which case
+        # we fallback to 0.0
+        simulation_context = SimulationContext.instance()
+        elapsed_time = 0.0 if simulation_context is None else simulation_context.current_time
+
+        # Split the time in seconds and nanoseconds, guarding against the rounding of the nanoseconds overflowing
+        seconds = int(elapsed_time)
+        nanoseconds = int(round((elapsed_time - seconds) * 1e9))
+        if nanoseconds >= 1000000000:
+            seconds += 1
+            nanoseconds -= 1000000000
+
+        return Time(sec=seconds, nanosec=nanoseconds)
+
 
     def update_state(self, state):
         """
@@ -59,7 +94,7 @@ class ROS2PeopleBackend(PeopleBackend):
         pose = PoseStamped()
 
         # Update the header
-        pose.header.stamp = self.node.get_clock().now().to_msg()
+        pose.header.stamp = self.get_time_stamp()
         pose.header.frame_id = "map"
 
         # Fill the position and attitude of the vehicle in ENU

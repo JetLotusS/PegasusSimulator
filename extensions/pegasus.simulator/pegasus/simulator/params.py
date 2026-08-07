@@ -87,19 +87,19 @@ BACKENDS = {
 # Define the default settings for the simulation environment
 WORLD_SETTINGS = {
     'px4': {
-        "physics_dt": 1.0 / 250.0,
+        "physics_dt": 1.0 / 120.0,
         "stage_units_in_meters": 1.0,
         "rendering_dt": 1.0 / 60.0,
         "device": "cpu"
     },
     'ardupilot': {
-        "physics_dt": 1.0 / 250.0, # Reach communication of 250hz with ardupilot sitl
+        "physics_dt": 1.0 / 120.0, # Reach communication of 120hz with ardupilot sitl
         "stage_units_in_meters": 1.0,
         "rendering_dt": 1.0 / 120.0,
         "device": "cpu"
     },
     'ros2': {
-        "physics_dt": 1.0 / 250.0,
+        "physics_dt": 1.0 / 60.0,
         "stage_units_in_meters": 1.0,
         "rendering_dt": 1.0 / 60.0,
         "device": "cpu"
